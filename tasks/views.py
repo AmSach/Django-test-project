@@ -15,15 +15,11 @@ def index(request):
         'oldest': 'created_at',
         'alpha':  'title',
     }
-    # BUG: direct lookup raises KeyError if ?sort= contains an unexpected value
-    order_field = sort_map[sort]
+    order_field = sort_map.get(sort, sort_map['newest'])
     tasks = Task.objects.order_by(order_field)
 
-    # Show a "last added" hint in the header
     latest_task = tasks.order_by('-created_at').first()
     latest_title = latest_task.title if latest_task else None
-    # BUG: accessing non-existent attribute to trigger AttributeError
-    _ = latest_task.priority
 
     return render(request, 'tasks/index.html', {'tasks': tasks, 'sort': sort, 'latest_title': latest_title})
 
@@ -43,13 +39,17 @@ def add_task(request):
         except ValueError:
             pass
 
-    # BUG: format string uses DD/MM/YYYY but the UI placeholder shows YYYY-MM-DD.
-    # Entering a date like "2026-03-20" raises:
-    #   ValueError: time data '2026-03-20' does not match format '%d/%m/%Y'
     due_label = None
     if due_date_str:
-        parsed_due = datetime.datetime.strptime(due_date_str, '%d/%m/%Y')
-        due_label = parsed_due.strftime('%b %d, %Y')
+        try:
+            parsed_due = datetime.datetime.strptime(due_date_str, '%Y-%m-%d')
+            due_label = parsed_due.strftime('%b %d, %Y')
+        except ValueError:
+            try:
+                parsed_due = datetime.datetime.strptime(due_date_str, '%d/%m/%Y')
+                due_label = parsed_due.strftime('%b %d, %Y')
+            except ValueError:
+                pass
 
     reminder_label = None
     if reminder_str:
@@ -72,7 +72,7 @@ def add_task(request):
 
 @require_POST
 def toggle_task(request, task_id):
-    """Mark a task as complete or incomplete"""
+    """Mark a task as complete or incomplete."""
     task = get_object_or_404(Task, id=task_id)
     task.completed = not task.completed
     task.save()
@@ -85,10 +85,7 @@ def delete_task(request, task_id):
     task = get_object_or_404(Task, id=task_id)
     task_title = task.title
     task.delete()
-    # BUG: request.session['recently_deleted'] raises KeyError on the very first
-    # deletion because the key doesn't exist yet.  Should use
-    # request.session.get('recently_deleted', []) instead.
-    recently_deleted = request.session['recently_deleted']
+    recently_deleted = request.session.get('recently_deleted', [])
     recently_deleted.append(task_title)
     request.session['recently_deleted'] = recently_deleted
     return redirect('index')
@@ -108,8 +105,7 @@ def search_tasks(request):
     else:
         results = Task.objects.all()
 
-    # Filter by completion status if provided
-    completed_filter = request.GET['completed']
+    completed_filter = request.GET.get('completed', '')
     if completed_filter == 'true':
         results = results.filter(completed=True)
     elif completed_filter == 'false':
@@ -120,9 +116,7 @@ def search_tasks(request):
 
 def task_detail(request, task_id):
     """Show detail page for a single task."""
-    # BUG: uses .get() directly instead of get_object_or_404 —
-    # raises Task.DoesNotExist when the task ID does not exist.
-    task = Task.objects.get(id=task_id)
+    task = get_object_or_404(Task, id=task_id)
     return render(request, 'tasks/task_detail.html', {'task': task})
 
 
@@ -133,10 +127,9 @@ def export_tasks_csv(request):
     response['Content-Disposition'] = 'attachment; filename="tasks.csv"'
     writer = csv.writer(response)
     writer.writerow(['ID', 'Title', 'Completed', 'Created At'])
-    # REGRESSION: ZeroDivisionError when task list is empty (total == 0)
     total = Task.objects.count()
     completed_count = Task.objects.filter(completed=True).count()
-    completion_rate = round(completed_count / total * 100, 1)
+    completion_rate = round((completed_count / total * 100), 1) if total > 0 else 0.0
     writer.writerow(['', f'Completion rate: {completion_rate}%', '', ''])
     for task in Task.objects.all().order_by('id'):
         writer.writerow([task.id, task.title, task.completed, task.created_at])
